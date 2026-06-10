@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dina's Birthday Surprise 🎂</title>
+
+<!-- ════════════════════════════════════════════════════════════════════
+     DINA'S BIRTHDAY SURPRISE — gesture-controlled birthday gift page
+     ════════════════════════════════════════════════════════════════════
+     How it works:
+       1. Tap to begin → webcam starts (mirrored, selfie view).
+       2. Snap (pinch) your RIGHT hand  → party hat pops onto your head.
+       3. Snap again                    → birthday cake video slides up.
+       4. Make a heart with both hands  → speech bubble + confetti!
+
+     Tech: MediaPipe Hands (gestures) + MediaPipe Face Detection (head
+     tracking for the hat/bubble), both loaded from CDN. No build step.
+
+     NOTE: best served from a tiny local server, e.g.
+              python -m http.server
+     then open http://localhost:8000 — Chrome restricts some canvas
+     operations on file:// pages (the page still degrades gracefully).
+     ═══════════════════════════════════════════════════════════════════-->
+
+<!-- Pixel font -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+
+<!-- MediaPipe (pinned versions for stability) -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/face_detection.js"></script>
+
+<style>
+  /* ── Base / retro look ─────────────────────────────────────────────── */
+  :root {
+    --ink:    #16101f;   /* near-black purple            */
+    --paper:  #fff7e6;   /* warm white                   */
+    --yellow: #ffd95e;   /* matches the hat              */
+    --pink:   #f29cb3;
+    --teal:   #1d6e7e;
+    --shadow: 4px 4px 0 #000;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--ink); }
+  body { font-family: 'Press Start 2P', monospace; color: var(--paper); }
+
+  .pixelated { image-rendering: pixelated; image-rendering: crisp-edges; }
+
+  /* ── Webcam stage (mirrored like a selfie) ─────────────────────────── */
+  #webcam {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);          /* mirror: feels natural to the user */
+    z-index: 0;
+  }
+
+  /* ── Party hat (position driven from JS via transform) ─────────────── */
+  #hatTrack {
+    position: fixed; left: 0; top: 0; z-index: 20;
+    display: none; pointer-events: none; will-change: transform;
+  }
+  #hatTrack img { width: 100%; display: block; }
+  #hatTrack.visible { display: block; }
+  .pop-in { animation: popIn .55s cubic-bezier(.18,1.6,.4,1) both; transform-origin: 50% 90%; }
+  @keyframes popIn {
+    0%   { transform: scale(0)    rotate(-14deg); }
+    60%  { transform: scale(1.18) rotate(5deg);   }
+    100% { transform: scale(1)    rotate(0);      }
+  }
+
+  /* ── Speech bubble (tracks the head; inner element bobs) ───────────── */
+  #bubbleTrack {
+    position: fixed; left: 0; top: 0; z-index: 30;
+    display: none; pointer-events: none; will-change: transform;
+  }
+  #bubbleTrack.visible { display: block; }
+  .bob { animation: bob 2.8s ease-in-out infinite; position: relative; }
+  @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-12px); } }
+  #bubbleTrack img { width: 100%; display: block; }
+  #bubbleText {
+    position: absolute;
+    /* keep the text inside the bubble body (the tail uses the bottom ~40%) */
+    left: 7%; right: 7%; top: 4%; height: 52%;
+    display: flex; align-items: center; justify-content: center;
+    text-align: center; color: #000; line-height: 1.6;
+  }
+
+  /* ── Cake video (bottom-center) ────────────────────────────────────── */
+  #cakeWrap {
+    position: fixed; bottom: 0; left: 50%; z-index: 10;
+    transform: translate(-50%, 110%); opacity: 0;
+    transition: transform .8s cubic-bezier(.2,1.2,.35,1), opacity .6s ease;
+    width: min(58vw, 700px);
+  }
+  #cakeWrap.visible { transform: translate(-50%, 0); opacity: 1; }
+  #cake { display: none; }                /* hidden: frames render on the canvas */
+  #cakeCanvas { width: 100%; display: block; }
+  #soundBtn {
+    /* the 16:9 video has the square cake centered, so the visible cake's
+       right edge is ~21% in from the frame edge — park the button there */
+    position: absolute; top: 8px; right: 18%;
+    font-size: 18px; line-height: 1; cursor: pointer;
+    background: var(--yellow); border: 4px solid #000; box-shadow: var(--shadow);
+    padding: 8px; font-family: inherit;
+  }
+  #soundBtn:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 #000; }
+
+  /* ── FX canvas: sparkles + confetti ────────────────────────────────── */
+  #fx { position: fixed; inset: 0; z-index: 40; pointer-events: none; }
+
+  /* ── Instruction prompt ────────────────────────────────────────────── */
+  #instruction {
+    position: fixed; top: 22px; left: 50%; transform: translateX(-50%);
+    z-index: 50; display: none; max-width: 92vw;
+    background: rgba(22,16,31,.88);
+    border: 4px solid var(--yellow); box-shadow: var(--shadow);
+    padding: 16px 22px 12px; text-align: center;
+  }
+  #instruction.visible { display: block; }
+  #instructionText {
+    font-size: clamp(11px, 2vw, 19px); line-height: 1.7; color: var(--paper);
+    display: inline-block; vertical-align: middle;
+  }
+  #instruction.bump #instructionText { animation: bump .45s ease both; }
+  @keyframes bump { 0% { transform: scale(.6); } 70% { transform: scale(1.12); } 100% { transform: scale(1); } }
+  #cueIcon {
+    height: 2.4em; vertical-align: middle; margin-left: 12px; display: none;
+  }
+  #holdBar {
+    height: 8px; margin-top: 10px; background: #3a2c4e;
+    border: 2px solid #000; display: none;
+  }
+  #holdBarFill { height: 100%; width: 0%; background: var(--pink); }
+
+  /* ── Buttons / start overlay ───────────────────────────────────────── */
+  .pixel-btn {
+    font-family: inherit; cursor: pointer;
+    background: var(--yellow); color: #000;
+    border: 4px solid #000; box-shadow: var(--shadow);
+    padding: 18px 26px; font-size: clamp(13px, 2.2vw, 20px);
+  }
+  .pixel-btn:hover  { background: #ffe48a; }
+  .pixel-btn:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 #000; }
+
+  #resetBtn {
+    position: fixed; top: 18px; right: 18px; z-index: 60;
+    display: none; padding: 10px 14px; font-size: 12px;
+  }
+  #resetBtn.visible { display: block; }
+
+  #startOverlay {
+    position: fixed; inset: 0; z-index: 100;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 34px; text-align: center; padding: 24px;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(242,156,179,.22), transparent 45%),
+      radial-gradient(circle at 80% 75%, rgba(29,110,126,.35), transparent 50%),
+      var(--ink);
+  }
+  #startTitle {
+    font-size: clamp(20px, 4.6vw, 44px); color: var(--yellow);
+    line-height: 1.6; text-shadow: 5px 5px 0 #000, 10px 10px 0 rgba(242,156,179,.45);
+  }
+  #startSub  { font-size: clamp(10px, 1.7vw, 15px); color: var(--pink); line-height: 1.8; }
+  #startError { font-size: clamp(9px, 1.5vw, 13px); color: #ff7a7a; line-height: 1.8; max-width: 620px; display: none; }
+  #startBtn.loading { pointer-events: none; opacity: .75; }
+
+  /* gesture debug readout — only shown when the page is opened with ?debug=1 */
+  #debugHud {
+    position: fixed; bottom: 10px; left: 10px; z-index: 70;
+    display: none; white-space: pre;
+    font: 11px/1.6 monospace; color: #7dff7d;
+    background: rgba(0,0,0,.65); padding: 8px 10px;
+  }
+</style>
+</head>
+<body>
+
+  <!-- mirrored webcam stage -->
+  <video id="webcam" autoplay muted playsinline></video>
+
+  <!-- step 1: party hat, pinned above the tracked head -->
+  <div id="hatTrack"><img id="hatImg" class="pixelated" alt="party hat"></div>
+
+  <!-- step 2: cake video, bottom-center. The <video> is hidden (it drives
+       playback + audio); its frames are chroma-keyed onto the canvas so the
+       black background becomes transparent. -->
+  <div id="cakeWrap">
+    <canvas id="cakeCanvas" class="pixelated"></canvas>
+    <video id="cake" loop playsinline></video>
+    <button id="soundBtn" title="toggle sound">🔊</button>
+  </div>
+
+  <!-- step 3: speech bubble next to her head -->
+  <div id="bubbleTrack">
+    <div class="bob">
+      <img id="bubbleImg" class="pixelated" alt="speech bubble">
+      <div id="bubbleText"></div>
+    </div>
+  </div>
+
+  <!-- sparkles + confetti -->
+  <canvas id="fx"></canvas>
+
+  <!-- gesture instructions -->
+  <div id="instruction">
+    <span id="instructionText"></span><img id="cueIcon" class="pixelated" alt="heart hands cue">
+    <div id="holdBar"><div id="holdBarFill"></div></div>
+  </div>
+
+  <button id="resetBtn" class="pixel-btn">Reset 🔄</button>
+
+  <!-- live gesture numbers, visible only with ?debug=1 in the URL -->
+  <div id="debugHud"></div>
+
+  <!-- start screen (a user gesture is required before the camera starts) -->
+  <div id="startOverlay">
+    <div id="startTitle">DINA'S<br>BIRTHDAY<br>SURPRISE</div>
+    <div id="startSub">a little magic show,<br>starring you 💛</div>
+    <button id="startBtn" class="pixel-btn">Tap to begin 🎉</button>
+    <div id="startError"></div>
+  </div>
+
+<script>
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  EDIT ME — message + asset filenames                              ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+// Text rendered inside the speech bubble, in the pixel font.
+// NOTE: your current speech-bubble.gif already has a message baked into
+// the animation (it types out "OMAR LOVES YOU SO MUCH" by itself!), so
+// leave this empty ("") to let the gif do the talking. If you ever swap
+// in a BLANK bubble gif, put your message here instead, e.g.:
+//   const BIRTHDAY_MESSAGE = "Happy Birthday Dina! 💛";
+const BIRTHDAY_MESSAGE = "";
+
+const ASSETS = {
+  hat:    "party-hat.png",      // pixel-art party hat (grey bg auto-removed)
+  cake:   "cake.mp4",           // 10s cake video with audio
+  cue:    "heart-hands.png",    // instruction icon for the heart step
+  bubble: "speech-bubble.gif",  // animated pixel speech bubble (711×180)
+};
+
+const PROMPTS = {
+  snap1: "Snap your fingers! 🤏",
+  snap2: "Snap again! 🤏",
+  heart: "Make a heart with both hands! 💛",
+  done:  "🎉 Yaaay! Happy Birthday! 🎉",
+};
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  TUNING — gesture thresholds & timings                            ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+const TUNING = {
+  // Snap = pinch + release of thumb tip & index tip.
+  // Distances are measured in "hand widths" (wrist → middle-finger base),
+  // so they are independent of how far she stands from the camera.
+  PINCH_CLOSE_RATIO:  0.50,  // thumb–index closer than this  = pinched
+  PINCH_OPEN_RATIO:   0.75,  // thumb–index farther than this = released
+  SNAP_MAX_MS:        900,   // pinch→release must be quicker than this
+  SNAP_COOLDOWN_MS:   1100,  // ignore further snaps for this long
+  FINGER_EXT_RATIO:   1.15,  // tip→wrist distance for an "extended" finger
+  FINGERS_EXT_MIN:    0,     // of middle/ring/pinky, this many must be
+                             // extended to arm a snap. 0 = any pinch counts
+                             // (people naturally curl their other fingers
+                             // while pinching); raise to 1-2 to be stricter.
+  HAND_LOST_MS:       450,   // cancel a pinch if the hand vanishes this long
+  RIGHT_HAND_ONLY:    false, // MediaPipe's left/right labels flip around a
+                             // lot, so by default ANY hand may snap. Set true
+                             // to strictly require the right hand again.
+
+  // Heart hands = both hands together, up near the face, held briefly.
+  HEART_INDEX_DIST:   0.15,  // max distance between the two index tips
+  HEART_THUMB_DIST:   0.24,  // max distance between the two thumb tips
+  HEART_MAX_Y:        0.68,  // gesture centre must be above this (0=top)
+  HEART_HOLD_MS:      500,   // hold this long to confirm
+  HEART_GRACE_MS:     240,   // brief tracking dropouts don't reset the hold
+
+  // Head-tracking overlays
+  SMOOTHING:          0.22,  // 0..1 — higher = snappier, lower = floatier
+  HAT_WIDTH_FACTOR:   1.0,   // hat width relative to detected face width
+  HAT_OVERLAP:        0.04,  // how far the hat brim overlaps the forehead
+                             // (smaller/negative = perched higher)
+  FACE_EVERY_N:       2,     // run face detection every Nth frame (perf)
+
+  // Cake video chroma key: dark pixels are made transparent (soft ramp
+  // between LOW and HIGH). The video's background is ~rgb(31,31,31) in the
+  // centre square and pure black in the 16:9 side bars, so LOW sits above 31.
+  CAKE_KEY_LOW:       40,    // brightest channel ≤ this → fully transparent
+  CAKE_KEY_HIGH:      72,    // brightest channel ≥ this → fully opaque
+
+  // Only used when RIGHT_HAND_ONLY is true. (MediaPipe labels assume a
+  // pre-mirrored image; we feed the raw webcam frame, so labels arrive
+  // swapped — see isUsersRightHand.)
+  SWAP_HANDEDNESS:    true,
+};
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  DOM handles                                                      ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+const $ = (id) => document.getElementById(id);
+const video      = $("webcam");
+const hatTrack   = $("hatTrack"),   hatImg    = $("hatImg");
+const bubbleTrack= $("bubbleTrack"),bubbleImg = $("bubbleImg"), bubbleText = $("bubbleText");
+const cakeWrap   = $("cakeWrap"),   cake      = $("cake"),      soundBtn   = $("soundBtn");
+const cakeCanvas = $("cakeCanvas"), cakeCtx   = cakeCanvas.getContext("2d", { willReadFrequently: true });
+const fx         = $("fx"),         fxCtx     = fx.getContext("2d");
+const instruction= $("instruction"),instructionText = $("instructionText");
+const cueIcon    = $("cueIcon"),    holdBar   = $("holdBar"),   holdBarFill = $("holdBarFill");
+const resetBtn   = $("resetBtn");
+const startOverlay = $("startOverlay"), startBtn = $("startBtn"), startError = $("startError");
+const debugHud   = $("debugHud");
+const DEBUG = new URLSearchParams(location.search).has("debug");
+if (DEBUG) debugHud.style.display = "block";
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  State machine                                                    ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+const STEP = { SNAP1: "snap1", SNAP2: "snap2", HEART: "heart", DONE: "done" };
+let step = STEP.SNAP1;
+let running = false;          // true once camera + models are live
+let confettiOn = false;
+
+function setStep(next) {
+  step = next;
+  instructionText.textContent = PROMPTS[next];
+  cueIcon.style.display = (next === STEP.HEART && !cueIcon.dataset.missing) ? "inline-block" : "none";
+  holdBar.style.display = (next === STEP.HEART) ? "block" : "none";
+  holdBarFill.style.width = "0%";
+  // replay the little "bump" animation on the text
+  instruction.classList.remove("bump");
+  void instruction.offsetWidth;            // force reflow to restart animation
+  instruction.classList.add("bump");
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Geometry helpers — mirror-aware mapping                          ║
+   ║  MediaPipe gives normalized coords in the RAW (unmirrored) frame. ║
+   ║  The on-screen video is mirrored (scaleX(-1)) and object-fit:     ║
+   ║  cover-cropped, so we replicate that math to place DOM overlays.  ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+function viewMap() {
+  const sw = innerWidth, sh = innerHeight;
+  const vw = video.videoWidth || 1920, vh = video.videoHeight || 1080;
+  const scale = Math.max(sw / vw, sh / vh);          // object-fit: cover
+  const dw = vw * scale, dh = vh * scale;
+  return { sw, sh, dw, dh, ox: (sw - dw) / 2, oy: (sh - dh) / 2 };
+}
+// normalized (raw-frame) point → mirrored screen pixels
+function toScreen(nx, ny, m) {
+  return { x: m.sw - (m.ox + nx * m.dw), y: m.oy + ny * m.dh };
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Head tracking (face detection) — smoothed in normalized space    ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+const head = {
+  seen: false,
+  target: { cx: 0.5, cy: 0.35, w: 0.22, h: 0.3 },   // sensible default
+  cur:    { cx: 0.5, cy: 0.35, w: 0.22, h: 0.3 },
+};
+
+function onFaceResults(results) {
+  const dets = results.detections;
+  if (!dets || !dets.length) return;                 // keep last position
+  // largest face wins (in case someone photobombs the birthday girl)
+  let best = dets[0], bestW = 0;
+  for (const d of dets) {
+    const bb = d.boundingBox;
+    if (bb && bb.width > bestW) { bestW = bb.width; best = d; }
+  }
+  const bb = best.boundingBox;
+  if (!bb) return;
+  head.target = { cx: bb.xCenter, cy: bb.yCenter, w: bb.width, h: bb.height };
+  if (!head.seen) { head.cur = { ...head.target }; head.seen = true; } // no lerp-from-nowhere
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Gesture detection (hands)                                        ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+// MediaPipe determines handedness assuming the input image is already
+// mirrored (selfie). We send the RAW webcam frame, so the labels arrive
+// swapped: the user's real RIGHT hand is reported as "Left".
+function isUsersRightHand(label) {
+  return TUNING.SWAP_HANDEDNESS ? label === "Left" : label === "Right";
+}
+
+// hand landmark indices: 0 wrist, 4 thumb tip, 8 index tip,
+// 9 middle base, 12 middle tip, 16 ring tip, 20 pinky tip
+const snap  = { phase: "idle", pinchStart: 0, lastSeen: 0, lastSnap: 0 };
+const heart = { holdStart: 0, lastOk: 0 };
+
+function processSnap(lm, now) {
+  snap.lastSeen = now;
+  const handSize = dist(lm[0], lm[9]) || 1e-6;
+  const pinch = dist(lm[4], lm[8]) / handSize;
+  const extended = [12, 16, 20].filter(
+    (t) => dist(lm[t], lm[0]) / handSize > TUNING.FINGER_EXT_RATIO
+  ).length;
+
+  if (snap.phase === "idle") {
+    if (now - snap.lastSnap > TUNING.SNAP_COOLDOWN_MS &&
+        pinch < TUNING.PINCH_CLOSE_RATIO &&
+        extended >= TUNING.FINGERS_EXT_MIN) {
+      snap.phase = "pinched";
+      snap.pinchStart = now;
+    }
+  } else if (snap.phase === "pinched") {
+    if (now - snap.pinchStart > TUNING.SNAP_MAX_MS) {
+      snap.phase = "idle";                        // held too long — not a snap
+    } else if (pinch > TUNING.PINCH_OPEN_RATIO) {
+      snap.phase = "idle";                        // quick release — SNAP!
+      snap.lastSnap = now;
+      onSnap();
+    }
+  }
+}
+
+function processHeart(lmA, lmB, now) {
+  const iDist = dist(lmA[8], lmB[8]);              // index tips together (top of ♥)
+  const tDist = dist(lmA[4], lmB[4]);              // thumb tips together (point of ♥)
+  const cy = (lmA[8].y + lmB[8].y + lmA[4].y + lmB[4].y) / 4;
+  const ok = iDist < TUNING.HEART_INDEX_DIST &&
+             tDist < TUNING.HEART_THUMB_DIST &&
+             cy    < TUNING.HEART_MAX_Y;
+  if (ok) {
+    if (!heart.holdStart) heart.holdStart = now;
+    heart.lastOk = now;
+    if (now - heart.holdStart >= TUNING.HEART_HOLD_MS) {
+      heart.holdStart = 0;
+      onHeart();
+      return;
+    }
+  } else if (heart.holdStart && now - heart.lastOk > TUNING.HEART_GRACE_MS) {
+    heart.holdStart = 0;                           // hold broken — start over
+  }
+  holdBarFill.style.width = heart.holdStart
+    ? Math.min(100, ((now - heart.holdStart) / TUNING.HEART_HOLD_MS) * 100) + "%"
+    : "0%";
+}
+
+function onHandsResults(results) {
+  if (startOverlay.style.display !== "none") revealStage();  // models are live
+  const now = performance.now();
+  const hands = [];
+  if (results.multiHandLandmarks && results.multiHandedness) {
+    results.multiHandLandmarks.forEach((lm, i) => {
+      hands.push({ lm, right: isUsersRightHand(results.multiHandedness[i].label) });
+    });
+  }
+
+  if (step === STEP.SNAP1 || step === STEP.SNAP2) {
+    // any hand may snap unless strict mode is on (labels are unreliable);
+    // with several hands in frame, follow the one most actively pinching
+    const candidates = TUNING.RIGHT_HAND_ONLY ? hands.filter((h) => h.right) : hands;
+    let snapHand = null, bestRatio = Infinity;
+    for (const h of candidates) {
+      const size = dist(h.lm[0], h.lm[9]) || 1e-6;
+      const ratio = dist(h.lm[4], h.lm[8]) / size;
+      if (ratio < bestRatio) { bestRatio = ratio; snapHand = h; }
+    }
+    if (snapHand) {
+      processSnap(snapHand.lm, now);
+    } else if (snap.phase === "pinched" && now - snap.lastSeen > TUNING.HAND_LOST_MS) {
+      snap.phase = "idle";                         // lost mid-pinch — don't misfire
+    }
+  } else if (step === STEP.HEART) {
+    if (hands.length >= 2) {
+      processHeart(hands[0].lm, hands[1].lm, now);
+    } else if (heart.holdStart && now - heart.lastOk > TUNING.HEART_GRACE_MS) {
+      heart.holdStart = 0;
+      holdBarFill.style.width = "0%";
+    }
+  }
+
+  if (DEBUG) {
+    let line = `step:${step}  phase:${snap.phase}  hands:${hands.length}  face:${head.seen ? "y" : "n"}`;
+    hands.forEach((h, i) => {
+      const size = dist(h.lm[0], h.lm[9]) || 1e-6;
+      const pinch = dist(h.lm[4], h.lm[8]) / size;
+      const ext = [12, 16, 20].filter((t) => dist(h.lm[t], h.lm[0]) / size > TUNING.FINGER_EXT_RATIO).length;
+      line += `\nhand${i} (${h.right ? "R" : "L"})  pinch:${pinch.toFixed(2)}  ext:${ext}`;
+    });
+    debugHud.textContent = line;
+  }
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Sequence events                                                  ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+function onSnap() {
+  if (step === STEP.SNAP1) {
+    showHat();
+    setStep(STEP.SNAP2);
+  } else if (step === STEP.SNAP2) {
+    showCake();
+    setStep(STEP.HEART);
+  }
+}
+
+function onHeart() {
+  if (step !== STEP.HEART) return;
+  showBubble();
+  confettiOn = true;
+  setStep(STEP.DONE);
+}
+
+function showHat() {
+  hatTrack.classList.add("visible");
+  hatImg.classList.remove("pop-in");
+  void hatImg.offsetWidth;
+  hatImg.classList.add("pop-in");
+  positionOverlays();                               // place before sparkling
+  const r = hatRect();
+  sparkleBurst(r.x, r.y - r.w * 0.3);
+}
+
+async function showCake() {
+  cakeWrap.classList.add("visible");
+  cake.muted = false;                               // page already has a user
+  try {                                             // gesture, so unmuted
+    await cake.play();                              // autoplay usually works…
+  } catch {
+    cake.muted = true;                              // …otherwise play muted and
+    cake.play().catch(() => {});                    // offer tap-to-unmute
+  }
+  updateSoundBtn();
+}
+
+function showBubble() {
+  bubbleText.textContent = BIRTHDAY_MESSAGE;
+  bubbleTrack.classList.add("visible");
+  positionOverlays();
+  const m = viewMap();
+  const p = toScreen(head.cur.cx, head.cur.cy - head.cur.h, m);
+  sparkleBurst(p.x + head.cur.w * m.dw, p.y);
+}
+
+soundBtn.addEventListener("click", () => {
+  cake.muted = !cake.muted;
+  if (!cake.paused) cake.play().catch(() => {});
+  updateSoundBtn();
+});
+function updateSoundBtn() { soundBtn.textContent = cake.muted ? "🔇" : "🔊"; }
+
+resetBtn.addEventListener("click", () => {
+  hatTrack.classList.remove("visible");
+  bubbleTrack.classList.remove("visible");
+  cakeWrap.classList.remove("visible");
+  cake.pause(); cake.currentTime = 0;
+  cakeCtx.clearRect(0, 0, cakeCanvas.width, cakeCanvas.height);
+  confettiOn = false; particles.length = 0;
+  snap.phase = "idle"; snap.lastSnap = 0;
+  heart.holdStart = 0;
+  setStep(STEP.SNAP1);
+});
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Overlay placement (runs every animation frame, smoothed)         ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+function hatRect() {
+  const m = viewMap();
+  const t = TUNING.SMOOTHING;
+  head.cur.cx = lerp(head.cur.cx, head.target.cx, t);
+  head.cur.cy = lerp(head.cur.cy, head.target.cy, t);
+  head.cur.w  = lerp(head.cur.w,  head.target.w,  t);
+  head.cur.h  = lerp(head.cur.h,  head.target.h,  t);
+
+  const c = toScreen(head.cur.cx, head.cur.cy, m);
+  const faceW = head.cur.w * m.dw;
+  const faceH = head.cur.h * m.dh;
+  const faceTop = c.y - faceH / 2;
+  return { x: c.x, y: faceTop + faceH * TUNING.HAT_OVERLAP, w: faceW * TUNING.HAT_WIDTH_FACTOR, faceW, faceH, faceTop, m };
+}
+
+function positionOverlays() {
+  if (!running) return;
+  const r = hatRect();
+
+  if (hatTrack.classList.contains("visible")) {
+    hatTrack.style.width = r.w + "px";
+    // anchor: bottom-centre of the hat sits just above the forehead
+    hatTrack.style.transform = `translate(${r.x}px, ${r.y}px) translate(-50%, -100%)`;
+  }
+
+  if (bubbleTrack.classList.contains("visible")) {
+    const bw = Math.max(250, Math.min(r.faceW * 2.8, 500));
+    const bh = bw * (180 / 711);                  // the gif's aspect ratio
+    bubbleTrack.style.width = bw + "px";
+    bubbleText.style.fontSize = Math.max(9, Math.min(18, bw / 27)) + "px";
+    // to HER right = screen-right in the mirrored view; the bubble's tail
+    // (bottom-left of the gif) points back toward her head
+    let bx = r.x + r.faceW * 0.62 - bw * 0.14;    // left edge of the bubble
+    let by = r.faceTop + r.faceH * 0.10;          // bottom edge of the bubble
+    bx = Math.min(Math.max(8, bx), r.m.sw - bw - 8);   // clamp fully on-screen
+    by = Math.min(Math.max(bh + 20, by), r.m.sh - 8);  // (bob adds ~12px above)
+    bubbleTrack.style.transform = `translate(${bx}px, ${by}px) translate(0, -100%)`;
+  }
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  FX: sparkles + gentle confetti (one tiny particle system)        ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+const PALETTE = ["#ffd95e", "#f29cb3", "#35b6c9", "#ffffff", "#ffae34", "#b89cff"];
+const particles = [];
+const CONFETTI_MAX = 130;
+
+function sparkleBurst(x, y) {
+  for (let i = 0; i < 26; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 90 + Math.random() * 240;
+    particles.push({
+      kind: "spark", x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+      size: 4 + Math.random() * 6,
+      color: PALETTE[(Math.random() * PALETTE.length) | 0],
+      life: 0, maxLife: 0.6 + Math.random() * 0.5,
+    });
+  }
+}
+
+function spawnConfetti() {
+  const alive = particles.filter((p) => p.kind === "conf").length;
+  if (alive >= CONFETTI_MAX || Math.random() > 0.5) return;
+  particles.push({
+    kind: "conf",
+    x: Math.random() * fx.width, y: -12,
+    vx: (Math.random() - 0.5) * 30, vy: 50 + Math.random() * 70,
+    size: 6 + Math.random() * 6,
+    color: PALETTE[(Math.random() * PALETTE.length) | 0],
+    sway: Math.random() * Math.PI * 2,
+    life: 0, maxLife: 999,
+  });
+}
+
+let lastFx = performance.now();
+function drawFx(now) {
+  const dt = Math.min(0.05, (now - lastFx) / 1000);
+  lastFx = now;
+  fxCtx.clearRect(0, 0, fx.width, fx.height);
+  if (confettiOn) spawnConfetti();
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt;
+    if (p.kind === "spark") {
+      p.vy += 300 * dt;                              // gravity
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.life > p.maxLife) { particles.splice(i, 1); continue; }
+      fxCtx.globalAlpha = 1 - p.life / p.maxLife;
+    } else {
+      p.sway += dt * 2.2;
+      p.x += (p.vx + Math.sin(p.sway) * 35) * dt;
+      p.y += p.vy * dt;
+      if (p.y > fx.height + 16) { particles.splice(i, 1); continue; }
+      fxCtx.globalAlpha = 0.9;
+    }
+    fxCtx.fillStyle = p.color;                       // chunky pixel squares
+    fxCtx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
+  }
+  fxCtx.globalAlpha = 1;
+}
+
+function sizeFxCanvas() { fx.width = innerWidth; fx.height = innerHeight; }
+addEventListener("resize", sizeFxCanvas);
+sizeFxCanvas();
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Cake chroma key: copy the current video frame to a canvas at     ║
+   ║  half resolution (it's chunky pixel art — no detail is lost) and  ║
+   ║  turn the black background transparent so the cake floats free.   ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+function keyCakeFrame() {
+  if (!cakeWrap.classList.contains("visible") || cake.paused || cake.readyState < 2) return;
+  const w = (cake.videoWidth >> 1) || 960, h = (cake.videoHeight >> 1) || 540;
+  if (cakeCanvas.width !== w) { cakeCanvas.width = w; cakeCanvas.height = h; }
+  cakeCtx.drawImage(cake, 0, 0, w, h);
+  const im = cakeCtx.getImageData(0, 0, w, h), d = im.data;
+  const lo = TUNING.CAKE_KEY_LOW, hi = TUNING.CAKE_KEY_HIGH, span = hi - lo;
+  for (let i = 0; i < d.length; i += 4) {
+    const m = Math.max(d[i], d[i + 1], d[i + 2]);     // brightest channel
+    d[i + 3] = m <= lo ? 0 : m >= hi ? 255 : (((m - lo) * 255) / span) | 0;
+  }
+  cakeCtx.putImageData(im, 0, 0);
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Hat image prep: remove a solid grey background, keep it crisp.   ║
+   ║  Flood-fills transparency in from the borders, so grey pixels     ║
+   ║  INSIDE the hat artwork are never punched out. If the PNG is      ║
+   ║  already transparent this is a no-op.                             ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+function loadImage(src) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = rej;
+    img.src = src;
+  });
+}
+
+async function prepareHat() {
+  try {
+    const img = await loadImage(ASSETS.hat);
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const { width: w, height: h } = c;
+    const im = ctx.getImageData(0, 0, w, h);         // throws on file:// — caught below
+    const d = im.data;
+
+    const idx = (x, y) => (y * w + x) * 4;
+    // background colour = average of the four corner pixels
+    const corners = [idx(0, 0), idx(w - 1, 0), idx(0, h - 1), idx(w - 1, h - 1)];
+    const bg = [0, 1, 2, 3].map((ch) => corners.reduce((s, i) => s + d[i + ch], 0) / 4);
+
+    if (bg[3] > 16) {                                 // corners opaque → remove bg
+      const TOL = 32;
+      const isBg = (i) =>
+        d[i + 3] > 16 &&
+        Math.abs(d[i]     - bg[0]) < TOL &&
+        Math.abs(d[i + 1] - bg[1]) < TOL &&
+        Math.abs(d[i + 2] - bg[2]) < TOL;
+
+      // flood fill from every border pixel that matches the bg colour
+      const visited = new Uint8Array(w * h);
+      const stack = [];
+      for (let x = 0; x < w; x++) { stack.push(x, 0, x, h - 1); }
+      for (let y = 0; y < h; y++) { stack.push(0, y, w - 1, y); }
+      while (stack.length) {
+        const y = stack.pop(), x = stack.pop();
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const v = y * w + x;
+        if (visited[v]) continue;
+        visited[v] = 1;
+        const i = v * 4;
+        if (!isBg(i)) continue;
+        d[i + 3] = 0;                                 // make transparent
+        stack.push(x + 1, y, x - 1, y, x, y + 1, x, y - 1);
+      }
+      ctx.putImageData(im, 0, 0);
+      hatImg.src = c.toDataURL("image/png");
+      return;
+    }
+    hatImg.src = ASSETS.hat;                          // already transparent
+  } catch (e) {
+    // canvas pixel access can be blocked on file:// pages — degrade gracefully
+    console.warn("Hat background removal skipped (serve via http:// to enable):", e);
+    hatImg.src = ASSETS.hat;
+  }
+}
+
+/* ╔══════════════════════════════════════════════════════════════════╗
+   ║  Boot: camera + MediaPipe + main loops                            ║
+   ╚══════════════════════════════════════════════════════════════════╝ */
+let handsModel, faceModel;
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1920 }, height: { ideal: 1080 }, facingMode: "user" },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await new Promise((res) => (video.onloadedmetadata = res));
+  await video.play();
+}
+
+function initModels() {
+  handsModel = new Hands({
+    locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`,
+  });
+  handsModel.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.5,
+  });
+  handsModel.onResults(onHandsResults);
+
+  faceModel = new FaceDetection({
+    locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/${f}`,
+  });
+  faceModel.setOptions({ model: "short", minDetectionConfidence: 0.5 });
+  faceModel.onResults(onFaceResults);
+}
+
+const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+
+// detection loop: paced by rAF but skips itself while a model is busy,
+// so the render loop below always stays smooth
+async function detectLoop() {
+  let frame = 0;
+  while (running) {
+    if (video.readyState >= 2) {
+      try {
+        await handsModel.send({ image: video });
+        if (frame % TUNING.FACE_EVERY_N === 0) await faceModel.send({ image: video });
+      } catch (e) { console.error("detection error:", e); }
+      frame++;
+    }
+    await nextFrame();
+  }
+}
+
+// render loop: overlays + particles every display frame
+let renderFrame = 0;
+function renderLoop(now) {
+  positionOverlays();
+  if (renderFrame++ % 2 === 0) keyCakeFrame();   // ~30fps is plenty for video
+  drawFx(now || performance.now());
+  requestAnimationFrame(renderLoop);
+}
+
+function revealStage() {
+  startOverlay.style.display = "none";
+  instruction.classList.add("visible");
+  resetBtn.classList.add("visible");
+  setStep(STEP.SNAP1);
+}
+
+startBtn.addEventListener("click", async () => {
+  startBtn.classList.add("loading");
+  startBtn.textContent = "Loading magic… ✨";
+  startError.style.display = "none";
+  try {
+    await startCamera();
+    await prepareHat();
+    bubbleImg.src = ASSETS.bubble;
+    cake.src = ASSETS.cake;
+    cake.load();
+    cueIcon.src = ASSETS.cue;
+    cueIcon.onerror = () => { cueIcon.dataset.missing = "1"; cueIcon.style.display = "none"; };
+    initModels();
+    running = true;
+    detectLoop();                       // overlay hides on first hand results
+    requestAnimationFrame(renderLoop);
+    // safety net: if the models warm up with no hands in frame yet,
+    // reveal the stage anyway after a moment
+    setTimeout(() => { if (running && startOverlay.style.display !== "none") revealStage(); }, 6000);
+  } catch (err) {
+    console.error(err);
+    startBtn.classList.remove("loading");
+    startBtn.textContent = "Tap to begin 🎉";
+    startError.style.display = "block";
+    startError.textContent =
+      err.name === "NotAllowedError"
+        ? "Camera permission was blocked 🥺 — allow camera access for this page, then try again."
+        : "Could not start the camera 🥺 — make sure one is connected and not in use, then try again.";
+  }
+});
+</script>
+</body>
+</html>
